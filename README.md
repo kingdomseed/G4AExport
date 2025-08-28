@@ -39,23 +39,42 @@ Setup
      - `BQ_DATASET`: `analytics_465735482`
      - `PH_PROJECT_API_KEY`: from your PostHog project settings
      - `PH_HOST`: `https://us.posthog.com` or `https://eu.posthog.com`
+     - `PH_PROJECT_ID`: `209207` (yours)
+     - `PH_PERSONAL_API_KEY`: Personal API token to query with HogQL (optional)
      - `START_DATE` / `END_DATE` in `YYYYMMDD` (date-sharded table suffixes)
 
 4) Step 2 – Test querying GA4 in BigQuery:
 
    - `python scripts/ga4_posthog_migrate.py --mode test --limit 20`
+   - Include intraday tables (optional): add `--include-intraday`
+   - Include all events (no excludes): pass `--exclude ""`
+
+   Extra utilities:
+   - List top events in GA4 range: `--mode events-summary`
+   - ID coverage check: `--mode ids`
 
    This prints sample events, confirms access, and shows distinct event names.
 
 5) Step 3 – Convert and dry-run (no network to PostHog):
 
    - `python scripts/ga4_posthog_migrate.py --mode dry-run --limit 50`
+   - Include all events: `--exclude ""`
 
    This converts to PostHog schema and prints a few converted payloads.
 
 6) Step 3 – Send a small batch to PostHog:
 
    - `python scripts/ga4_posthog_migrate.py --mode migrate --limit 200`
+   - Include all events: `--exclude ""`
+
+7) Verify in PostHog (optional; requires PAT):
+
+   - `python scripts/ga4_posthog_migrate.py --mode ph-scan --start 20250810 --end 20250810`
+
+8) Migrate a whole range (day-by-day iteration):
+
+   - `python scripts/ga4_posthog_migrate.py --mode migrate-range --from 20241101 --to 20250827 --exclude ""`
+   - Add `--include-intraday` to include the current day’s intraday tables on the final day.
 
    Notes:
    - Uses `historical_migration=true` so data is marked as historical.
@@ -82,5 +101,56 @@ Troubleshooting
 - BigQuery auth errors: re-run `gcloud auth application-default login`.
  - Using local SDK: prefix commands with `./google-cloud-sdk/bin/` or run `source google-cloud-sdk/path.zsh.inc` for the shell session.
 - Permissions: ensure your user has BigQuery Data Viewer on the dataset.
+
+Monthly backfill (one month at a time)
+
+Run these commands to migrate all events month-by-month. Adjust the range if you’ve already imported some days.
+
+- November 2024:
+  - `python scripts/ga4_posthog_migrate.py --mode migrate-range --from 20241101 --to 20241130 --exclude ""`
+- December 2024:
+  - `python scripts/ga4_posthog_migrate.py --mode migrate-range --from 20241201 --to 20241231 --exclude ""`
+- January 2025:
+  - `python scripts/ga4_posthog_migrate.py --mode migrate-range --from 20250101 --to 20250131 --exclude ""`
+- February 2025:
+  - `python scripts/ga4_posthog_migrate.py --mode migrate-range --from 20250201 --to 20250228 --exclude ""`
+- March 2025:
+  - `python scripts/ga4_posthog_migrate.py --mode migrate-range --from 20250301 --to 20250331 --exclude ""`
+- April 2025:
+  - `python scripts/ga4_posthog_migrate.py --mode migrate-range --from 20250401 --to 20250430 --exclude ""`
+- May 2025:
+  - `python scripts/ga4_posthog_migrate.py --mode migrate-range --from 20250501 --to 20250531 --exclude ""`
+- June 2025:
+  - `python scripts/ga4_posthog_migrate.py --mode migrate-range --from 20250601 --to 20250630 --exclude ""`
+- July 2025:
+  - `python scripts/ga4_posthog_migrate.py --mode migrate-range --from 20250701 --to 20250731 --exclude ""`
+- August 2025 (example window before intraday import you ran):
+  - `python scripts/ga4_posthog_migrate.py --mode migrate-range --from 20250801 --to 20250823 --exclude ""`
+
+Tip: Use `--include-intraday` only for the current day if you want near-real-time ingestion, then rerun that single day without `--include-intraday` tomorrow to finalize.
+
+Daily ongoing import
+
+Run these to keep PostHog up-to-date going forward.
+
+- Finalized yesterday (recommended daily job):
+  - macOS zsh: `python scripts/ga4_posthog_migrate.py --mode migrate-range --from $(date -v-1d +%Y%m%d) --to $(date -v-1d +%Y%m%d) --exclude ""`
+  - Cross-platform (Python one-liner):
+    - `python - <<'PY' \
+from datetime import date, timedelta; d=(date.today()-timedelta(days=1)).strftime('%Y%m%d');
+print(f"python scripts/ga4_posthog_migrate.py --mode migrate-range --from {d} --to {d} --exclude \"\"")
+PY \
+| bash`
+
+- Optional intraday for today (near-real-time):
+  - `python scripts/ga4_posthog_migrate.py --mode migrate-range --from $(date +%Y%m%d) --to $(date +%Y%m%d) --exclude "" --include-intraday`
+  - Tomorrow, rerun today without `--include-intraday` to finalize.
+
+Notes
+
+- `--exclude ""` ensures we include all GA4 events (no default exclusions).
+- `historical_migration=true` is already set; imported events are marked as historical.
+- `$insert_id` is set for idempotency (safe to rerun days without dupes).
+- Distinct IDs are derived from GA4 identifiers with sensible fallbacks; use `--missing-id-policy skip` to drop events with no usable ID.
 - PostHog auth errors: verify `PH_PROJECT_API_KEY` and `PH_HOST`.
 - GA4 export cadence: if using daily export, use completed dates; intraday tables may be incomplete.

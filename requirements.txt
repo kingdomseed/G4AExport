@@ -3,3 +3,4 @@ google-auth>=2.30.0
 posthog>=3.5.0
 python-dotenv>=1.0.1
 rich>=13.7.1
+requests>=2.32.3

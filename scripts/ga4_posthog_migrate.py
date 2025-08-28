@@ -4,6 +4,7 @@ import os
 import sys
 from datetime import datetime
 from typing import Any, Dict, Iterable, List, Optional, Tuple
+import hashlib
 
 from dotenv import load_dotenv
 from rich import print
@@ -131,6 +132,16 @@ def get_person_properties(row: Dict[str, Any]) -> Dict[str, Any]:
     return props
 
 
+def get_user_property(row: Dict[str, Any], key: str) -> Any:
+    """Fetch a single user property value by key from GA4 user_properties."""
+    up = row.get("user_properties") or []
+    if isinstance(up, Iterable):
+        for prop in up:
+            if isinstance(prop, dict) and prop.get("key") == key:
+                return coalesce_value(prop.get("value", {}))
+    return None
+
+
 KEY_MAPPING = {
     "page_title": "title",
     "page_location": "$current_url",
@@ -146,6 +157,17 @@ KEY_MAPPING = {
     "country": "$geoip_country_name",
     "continent": "$geoip_continent_name",
     "region": "$geoip_subdivision_1_name",
+    # Mobile app-friendly mappings
+    "firebase_screen": "$screen_name",
+    "app_version": "$app_version",
+    # Traffic / UTM-like mappings from GA4 export
+    "traffic_source.source": "$utm_source",
+    "traffic_source.medium": "$utm_medium",
+    "traffic_source.name": "$utm_campaign",
+    "collected_traffic_source.gclid": "$gclid",
+    "collected_traffic_source.dclid": "$dclid",
+    "collected_traffic_source.wbraid": "$wbraid",
+    "collected_traffic_source.gbraid": "$gbraid",
 }
 
 
@@ -186,6 +208,14 @@ def map_event_name(ga_name: Optional[str]) -> Optional[str]:
         return "$pageview"
     if ga_name == "user_engagement":
         return "$autocapture"
+    if ga_name == "screen_view":
+        return "$screen"
+    if ga_name == "first_open":
+        return "Application Installed"
+    if ga_name == "app_update":
+        return "Application Updated"
+    if ga_name == "app_open":
+        return "Application Opened"
     return ga_name
 
 
@@ -198,18 +228,34 @@ def to_timestamp(micros: Optional[int]) -> Optional[datetime]:
         return None
 
 
-def build_query(project: str, dataset: str, start: str, end: str, exclude: List[str], limit: Optional[int]) -> str:
+def build_query(project: str, dataset: str, start: str, end: str, exclude: List[str], limit: Optional[int], include_intraday: bool = False) -> str:
     table_prefix = env_str("TABLE_PREFIX", "events_")
     excludes = ", ".join([f"\"{e}\"" for e in exclude]) if exclude else ""
     where_excludes = f"AND event_name NOT IN ({excludes})" if excludes else ""
     limit_clause = f"LIMIT {int(limit)}" if limit else ""
-    query = f"""
-        SELECT *
-        FROM `{project}.{dataset}.{table_prefix}*`
-        WHERE _TABLE_SUFFIX BETWEEN '{start}' AND '{end}'
-        {where_excludes}
-        {limit_clause}
-    """
+    if include_intraday:
+        query = f"""
+            (
+                SELECT * FROM `{project}.{dataset}.{table_prefix}*`
+                WHERE _TABLE_SUFFIX BETWEEN '{start}' AND '{end}'
+                {where_excludes}
+            )
+            UNION ALL
+            (
+                SELECT * FROM `{project}.{dataset}.events_intraday_*`
+                WHERE _TABLE_SUFFIX BETWEEN '{start}' AND '{end}'
+                {where_excludes}
+            )
+            {limit_clause}
+        """
+    else:
+        query = f"""
+            SELECT *
+            FROM `{project}.{dataset}.{table_prefix}*`
+            WHERE _TABLE_SUFFIX BETWEEN '{start}' AND '{end}'
+            {where_excludes}
+            {limit_clause}
+        """
     return "\n".join(line.rstrip() for line in query.splitlines() if line.strip())
 
 
@@ -267,17 +313,64 @@ def summarize_events(rows: Iterable[Dict[str, Any]], limit_preview: int = 10):
         print(table2)
 
 
-def convert_and_optionally_send(rows: Iterable[Any], mode: str, ph: Optional[Posthog]):
+def _hash_distinct_id(seed_parts: List[Any]) -> str:
+    data = "|".join(str(p) for p in seed_parts if p is not None)
+    return hashlib.sha256(data.encode("utf-8")).hexdigest()[:32]
+
+
+def compute_distinct_id(d: Dict[str, Any], flat: Dict[str, Any], missing_policy: str = "hash") -> Optional[str]:
+    # Preferred IDs
+    for k in ("user_id", "user_pseudo_id"):
+        v = d.get(k)
+        if v:
+            return str(v)
+    # Common mobile identifiers
+    app_info = d.get("app_info") or {}
+    device = d.get("device") or {}
+    candidates = [
+        app_info.get("app_instance_id"),
+        device.get("advertising_id"),
+        device.get("vendor_id"),
+        flat.get("app_instance_id"),
+    ]
+    for v in candidates:
+        if v:
+            return str(v)
+
+    if missing_policy == "skip":
+        return None
+    if missing_policy == "literal-unknown":
+        return "unknown"
+
+    # Hash policy: build a stable-ish seed from app + device + session
+    ga_session_id = flat.get("ga_session_id") or get_user_property(d, "ga_session_id")
+    seed = [
+        app_info.get("id"),  # bundle id/package
+        app_info.get("firebase_app_id"),
+        device.get("mobile_os_hardware_model") or device.get("mobile_model_name"),
+        ga_session_id,
+    ]
+    # If still too weak, add timestamp and event_name as last resort
+    if not any(seed):
+        seed.extend([d.get("event_timestamp"), d.get("event_name")])
+    return _hash_distinct_id(seed)
+
+
+def convert_and_optionally_send(rows: Iterable[Any], mode: str, ph: Optional[Posthog], missing_id_policy: str = "hash"):
     sent = 0
     previewed = 0
+    skipped = 0
     for row in rows:
         d = row_to_dict(row)
-        distinct_id = d.get("user_id") or d.get("user_pseudo_id") or "unknown"
+        flat = flatten_row(d)
+        distinct_id = compute_distinct_id(d, flat, missing_policy=missing_id_policy)
         ph_event_name = map_event_name(d.get("event_name"))
         timestamp = to_timestamp(d.get("event_timestamp"))
-
-        flat = flatten_row(d)
         properties = get_properties(flat)
+        # Add $insert_id for idempotency (dedupe) in PostHog
+        if distinct_id and d.get("event_timestamp"):
+            insert_id_seed = f"{distinct_id}|{d.get('event_name')}|{d.get('event_timestamp')}"
+            properties["$insert_id"] = hashlib.sha256(insert_id_seed.encode("utf-8")).hexdigest()[:32]
         person_props = get_person_properties(d)
         if person_props:
             properties["$set"] = person_props
@@ -285,13 +378,16 @@ def convert_and_optionally_send(rows: Iterable[Any], mode: str, ph: Optional[Pos
         if mode in ("dry-run", "test"):
             if previewed < 5:
                 print({
-                    "distinct_id": distinct_id,
+                    "distinct_id": distinct_id or "<skipped>",
                     "event": ph_event_name,
                     "timestamp": timestamp.isoformat() if timestamp else None,
                     "properties": {k: properties[k] for k in list(properties.keys())[:8]},
                 })
                 previewed += 1
         elif mode == "migrate" and ph is not None:
+            if not distinct_id:
+                skipped += 1
+                continue
             ph.capture(
                 distinct_id=distinct_id,
                 event=ph_event_name,
@@ -302,18 +398,29 @@ def convert_and_optionally_send(rows: Iterable[Any], mode: str, ph: Optional[Pos
     if mode == "migrate" and ph is not None:
         ph.flush()
         print(f"[green]Sent {sent} events to PostHog[/green]")
+        if skipped:
+            print(f"[yellow]Skipped {skipped} events due to missing distinct_id (policy={missing_id_policy})[/yellow]")
 
 
 def main():
     load_dotenv()
     parser = argparse.ArgumentParser(description="GA4 → PostHog migration helper")
-    parser.add_argument("--mode", choices=["tables", "test", "dry-run", "migrate"], default="test")
+    parser.add_argument("--mode", choices=["tables", "ids", "events-summary", "test", "dry-run", "migrate", "migrate-range", "ph-scan"], default="test")
     parser.add_argument("--project", default=env_str("GCP_PROJECT_ID"))
     parser.add_argument("--dataset", default=env_str("BQ_DATASET"))
     parser.add_argument("--start", default=env_str("START_DATE"))
     parser.add_argument("--end", default=env_str("END_DATE"))
     parser.add_argument("--limit", type=int, default=int(env_str("LIMIT", "0") or 0))
     parser.add_argument("--exclude", default=env_str("EXCLUDE_EVENT_NAMES", ",".join(DEFAULT_EXCLUDES)))
+    parser.add_argument("--include-intraday", action="store_true", help="Include events_intraday_* tables as well")
+    parser.add_argument("--missing-id-policy", choices=["hash", "skip", "literal-unknown"], default="hash",
+                        help="What to do when no stable identifier is found")
+    # Range migration controls
+    parser.add_argument("--from", dest="from_date", help="Start date (YYYYMMDD) for migrate-range")
+    parser.add_argument("--to", dest="to_date", help="End date (YYYYMMDD) for migrate-range")
+    # PostHog query options
+    parser.add_argument("--ph-pat", default=env_str("PH_PERSONAL_API_KEY"), help="PostHog Personal API token for HogQL queries")
+    parser.add_argument("--ph-project", default=env_str("PH_PROJECT_ID"), help="PostHog Project ID for queries")
 
     args = parser.parse_args()
     if not args.project or not args.dataset or not args.start or not args.end:
@@ -333,7 +440,36 @@ def main():
             print(" -", d.get("table_id"))
         return
 
-    sql = build_query(args.project, args.dataset, args.start, args.end, exclude, args.limit)
+    if args.mode == "ids":
+        # Coverage of identifier fields for selected date range
+        sql = f"""
+            SELECT
+              COUNT(1) as total,
+              COUNTIF(user_id IS NOT NULL) as user_id_present,
+              COUNTIF(user_pseudo_id IS NOT NULL) as user_pseudo_id_present
+            FROM `{args.project}.{args.dataset}.events_*`
+            WHERE _TABLE_SUFFIX BETWEEN '{args.start}' AND '{args.end}'
+        """
+        rows = run_query(client, sql)
+        for r in rows:
+            d = row_to_dict(r)
+            print({k: d.get(k) for k in ("total", "user_id_present", "user_pseudo_id_present")})
+
+        # Show a few rows where pseudo is NULL, to inspect other candidates
+        sql2 = f"""
+            SELECT event_name, event_timestamp, app_info, device, user_properties, event_params
+            FROM `{args.project}.{args.dataset}.events_*`
+            WHERE _TABLE_SUFFIX BETWEEN '{args.start}' AND '{args.end}'
+              AND user_pseudo_id IS NULL
+            LIMIT 5
+        """
+        null_rows = run_query(client, sql2)
+        print("Sample rows with NULL user_pseudo_id (if any):")
+        for r in null_rows:
+            print(row_to_dict(r))
+        return
+
+    sql = build_query(args.project, args.dataset, args.start, args.end, exclude, args.limit, include_intraday=args.include_intraday)
     rows = run_query(client, sql)
 
     if args.mode == "test":
@@ -343,8 +479,7 @@ def main():
     ph = None
     if args.mode == "migrate":
         if Posthog is None:
-            print("[red]posthog lib not available[/red]
-")
+            print("[red]posthog lib not available[/red]\n")
             sys.exit(2)
         ph_api_key = env_str("PH_PROJECT_API_KEY")
         ph_host = env_str("PH_HOST")
@@ -357,8 +492,65 @@ def main():
             debug=True,
             historical_migration=True,
         )
+    if args.mode == "events-summary":
+        summarize_events(rows)
+        return
 
-    convert_and_optionally_send(rows, args.mode, ph)
+    if args.mode == "migrate-range":
+        start = args.from_date or args.start
+        end = args.to_date or args.end
+        if not start or not end:
+            print("[red]--from/--to or --start/--end required[/red]")
+            sys.exit(2)
+        sd = datetime.strptime(start, "%Y%m%d").date()
+        ed = datetime.strptime(end, "%Y%m%d").date()
+        day = sd
+        while day <= ed:
+            ds = day.strftime("%Y%m%d")
+            print(f"[cyan]Migrating {ds}[/cyan]")
+            day_sql = build_query(args.project, args.dataset, ds, ds, exclude, None, include_intraday=(args.include_intraday and day == ed))
+            day_rows = run_query(client, day_sql)
+            if Posthog is None:
+                print("[red]posthog lib not available[/red]")
+                sys.exit(2)
+            if ph is None:
+                ph_api_key = env_str("PH_PROJECT_API_KEY")
+                ph_host = env_str("PH_HOST")
+                ph = Posthog(ph_api_key, host=ph_host, debug=True, historical_migration=True)
+            convert_and_optionally_send(day_rows, "migrate", ph, missing_id_policy=args.missing_id_policy)
+            day = day.fromordinal(day.toordinal() + 1)
+        return
+
+    if args.mode == "ph-scan":
+        pat = args.ph_pat
+        proj = args.ph_project
+        if not pat or not proj:
+            print("[red]PH_PERSONAL_API_KEY and PH_PROJECT_ID required for ph-scan[/red]")
+            sys.exit(2)
+        import requests
+        host = env_str("PH_HOST", "https://us.posthog.com").rstrip("/")
+        def hogql(q: str):
+            resp = requests.post(
+                f"{host}/api/projects/{proj}/query",
+                headers={"Authorization": f"Bearer {pat}"},
+                json={"query": {"kind": "HogQLQuery", "query": q}},
+                timeout=60,
+            )
+            resp.raise_for_status()
+            return resp.json()
+
+        q = f"""
+        SELECT event, count() as c
+        FROM events
+        WHERE timestamp >= toDateTime('{args.start} 00:00:00') AND timestamp < toDateTime('{args.end} 23:59:59')
+        GROUP BY event
+        ORDER BY c DESC
+        LIMIT 50
+        """
+        print(hogql(q))
+        return
+
+    convert_and_optionally_send(rows, args.mode, ph, missing_id_policy=args.missing_id_policy)
 
 
 if __name__ == "__main__":

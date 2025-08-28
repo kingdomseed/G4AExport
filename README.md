@@ -152,5 +152,24 @@ Notes
 - `historical_migration=true` is already set; imported events are marked as historical.
 - `$insert_id` is set for idempotency (safe to rerun days without dupes).
 - Distinct IDs are derived from GA4 identifiers with sensible fallbacks; use `--missing-id-policy skip` to drop events with no usable ID.
+
+Sunset Plan (Start Today → Switch Off GA)
+
+If you’re sunsetting Google Analytics but want to keep importing GA4 data until the cutoff, start from today and run these until the sunset date.
+
+- Immediately import today’s partial data (intraday):
+  - `python scripts/ga4_posthog_migrate.py --mode migrate-range --from $(date +%Y%m%d) --to $(date +%Y%m%d) --exclude "" --include-intraday`
+
+- Nightly finalize yesterday (recommended to schedule daily):
+  - macOS zsh (run daily):
+    - `python scripts/ga4_posthog_migrate.py --mode migrate-range --from $(date -v-1d +%Y%m%d) --to $(date -v-1d +%Y%m%d) --exclude ""`
+
+- Optional: run intraday multiple times per day (e.g., hourly) to reduce lag, then the nightly job finalizes yesterday.
+
+- On the final sunset day (last day GA4 is active):
+  - Run the intraday import for that date during the day, then a final run without `--include-intraday` after the day completes:
+    - `python scripts/ga4_posthog_migrate.py --mode migrate-range --from YYYYMMDD --to YYYYMMDD --exclude ""`
+
+After sunset, ensure your app/website captures directly to PostHog SDKs so future data flows without GA4.
 - PostHog auth errors: verify `PH_PROJECT_API_KEY` and `PH_HOST`.
 - GA4 export cadence: if using daily export, use completed dates; intraday tables may be incomplete.

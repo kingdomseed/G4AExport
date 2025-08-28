@@ -197,6 +197,22 @@ If you’ve configured a GA4 BigQuery Data Transfer (Preview) to a new dataset (
 - Migrate a backfilled range (example: 2025‑06‑28 → 2024‑11‑01):
   - `python scripts/ga4_posthog_migrate.py --mode migrate-range --project device-streaming-00375e30 --dataset analytics_001001 --from 20250628 --to 20241101 --exclude ""`
 
+Backfill convenience script
+
+To make backfill runs simpler, use the wrapper script which presets the dataset
+and includes all events by default:
+
+- One day test (no send):
+  - `python scripts/ga4_backfill_migrate.py --mode test --start 20250628 --end 20250628 --limit 50`
+- One day migrate (all events):
+  - `python scripts/ga4_backfill_migrate.py --mode migrate --start 20250628 --end 20250628`
+- Range migrate (day-by-day):
+  - `python scripts/ga4_backfill_migrate.py --mode migrate-range --from 20250628 --to 20241101`
+
+Notes:
+- The wrapper defaults to `BQ_DATASET_BACKFILL` (from `.env`) or `analytics_001001`.
+- You can still override with `--dataset` if needed.
+
 Notes:
 - Only migrate a given day from one dataset to avoid duplicate work (though `$insert_id` dedupes at PostHog ingestion).
 - No `--include-intraday` is needed for past dates; it’s only for the current day.

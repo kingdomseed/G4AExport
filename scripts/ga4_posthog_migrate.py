@@ -405,7 +405,7 @@ def convert_and_optionally_send(rows: Iterable[Any], mode: str, ph: Optional[Pos
 def main():
     load_dotenv()
     parser = argparse.ArgumentParser(description="GA4 → PostHog migration helper")
-    parser.add_argument("--mode", choices=["tables", "ids", "events-summary", "test", "dry-run", "migrate", "migrate-range", "ph-scan"], default="test")
+    parser.add_argument("--mode", choices=["tables", "ids", "events-summary", "test", "dry-run", "migrate", "migrate-range", "ph-scan", "verify-yesterday"], default="test")
     parser.add_argument("--project", default=env_str("GCP_PROJECT_ID"))
     parser.add_argument("--dataset", default=env_str("BQ_DATASET"))
     parser.add_argument("--start", default=env_str("START_DATE"))
@@ -552,6 +552,45 @@ def main():
         SELECT event, count() as c
         FROM events
         WHERE timestamp >= toDateTime('{args.start} 00:00:00') AND timestamp < toDateTime('{args.end} 23:59:59')
+        GROUP BY event
+        ORDER BY c DESC
+        LIMIT 50
+        """
+        print(hogql(q))
+        return
+
+    if args.mode == "verify-yesterday":
+        pat = args.ph_pat
+        proj = args.ph_project
+        def _valid_pat(p: Optional[str]) -> bool:
+            if not p:
+                return False
+            if "xxx" in p:
+                return False
+            return p.startswith("phx_") and len(p) > 20
+        if not _valid_pat(pat) or not proj:
+            print("[red]No valid PostHog Personal API Key provided. verify-yesterday is optional and only used for sanity checks.[/red]")
+            print("Set PH_PERSONAL_API_KEY in .env or pass --ph-pat to run verify-yesterday.")
+            sys.exit(2)
+        import requests
+        from datetime import date, timedelta
+        y = date.today() - timedelta(days=1)
+        start = y.strftime("%Y-%m-%d")
+        end = y.strftime("%Y-%m-%d")
+        host = env_str("PH_HOST", "https://us.posthog.com").rstrip("/")
+        def hogql(q: str):
+            resp = requests.post(
+                f"{host}/api/projects/{proj}/query",
+                headers={"Authorization": f"Bearer {pat}"},
+                json={"query": {"kind": "HogQLQuery", "query": q}},
+                timeout=60,
+            )
+            resp.raise_for_status()
+            return resp.json()
+        q = f"""
+        SELECT event, count() as c
+        FROM events
+        WHERE timestamp >= toDateTime('{start} 00:00:00') AND timestamp < toDateTime('{end} 23:59:59')
         GROUP BY event
         ORDER BY c DESC
         LIMIT 50

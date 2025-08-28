@@ -524,8 +524,17 @@ def main():
     if args.mode == "ph-scan":
         pat = args.ph_pat
         proj = args.ph_project
-        if not pat or not proj:
-            print("[red]PH_PERSONAL_API_KEY and PH_PROJECT_ID required for ph-scan[/red]")
+        def _valid_pat(p: Optional[str]) -> bool:
+            if not p:
+                return False
+            # Treat placeholder values as invalid
+            if "xxx" in p:
+                return False
+            return p.startswith("phx_") and len(p) > 20
+
+        if not _valid_pat(pat) or not proj:
+            print("[red]No valid PostHog Personal API Key provided. ph-scan is optional and only used for sanity checks.[/red]")
+            print("Set PH_PERSONAL_API_KEY in .env or pass --ph-pat to run ph-scan.")
             sys.exit(2)
         import requests
         host = env_str("PH_HOST", "https://us.posthog.com").rstrip("/")

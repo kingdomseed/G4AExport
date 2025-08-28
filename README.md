@@ -70,6 +70,7 @@ Setup
 7) Verify in PostHog (optional; requires PAT):
 
    - `python scripts/ga4_posthog_migrate.py --mode ph-scan --start 20250810 --end 20250810`
+   - Note: ph-scan is optional and only used for sanity checks. It requires a Personal API Key (PAT). If the PAT is not set, the script exits clearly with: “No valid PostHog Personal API Key provided. ph-scan is optional and only used for sanity checks.”
 
 8) Migrate a whole range (day-by-day iteration):
 
@@ -122,9 +123,9 @@ Run these commands to migrate all events month-by-month. Adjust the range if you
   - `python scripts/ga4_posthog_migrate.py --mode migrate-range --from 20250501 --to 20250531 --exclude ""`
 - June 2025:
   - `python scripts/ga4_posthog_migrate.py --mode migrate-range --from 20250601 --to 20250630 --exclude ""`
-- July 2025:
+- July 2025: (DONE)
   - `python scripts/ga4_posthog_migrate.py --mode migrate-range --from 20250701 --to 20250731 --exclude ""`
-- August 2025 (example window before intraday import you ran):
+- August 2025 (example window before intraday import you ran): (DONE)
   - `python scripts/ga4_posthog_migrate.py --mode migrate-range --from 20250801 --to 20250823 --exclude ""`
 
 Tip: Use `--include-intraday` only for the current day if you want near-real-time ingestion, then rerun that single day without `--include-intraday` tomorrow to finalize.

@@ -177,3 +177,26 @@ If you’re sunsetting Google Analytics but want to keep importing GA4 data unti
 After sunset, ensure your app/website captures directly to PostHog SDKs so future data flows without GA4.
 - PostHog auth errors: verify `PH_PROJECT_API_KEY` and `PH_HOST`.
 - GA4 export cadence: if using daily export, use completed dates; intraday tables may be incomplete.
+
+Using a second dataset for backfill (BigQuery Data Transfer)
+
+If you’ve configured a GA4 BigQuery Data Transfer (Preview) to a new dataset (for example `analytics_001001`) to backfill older days:
+
+- Wait for the backfill to complete, then list available tables:
+  - `python scripts/ga4_posthog_migrate.py --mode tables --project device-streaming-00375e30 --dataset analytics_001001`
+
+- Test a single day (example: 2025‑06‑28) without sending to PostHog:
+  - `python scripts/ga4_posthog_migrate.py --mode test --project device-streaming-00375e30 --dataset analytics_001001 --start 20250628 --end 20250628 --limit 50 --exclude ""`
+
+- Dry-run the conversion (preview transformed payloads):
+  - `python scripts/ga4_posthog_migrate.py --mode dry-run --project device-streaming-00375e30 --dataset analytics_001001 --start 20250628 --end 20250628 --limit 20 --exclude ""`
+
+- Migrate that single day to PostHog (all events):
+  - `python scripts/ga4_posthog_migrate.py --mode migrate --project device-streaming-00375e30 --dataset analytics_001001 --start 20250628 --end 20250628 --exclude ""`
+
+- Migrate a backfilled range (example: 2025‑06‑28 → 2024‑11‑01):
+  - `python scripts/ga4_posthog_migrate.py --mode migrate-range --project device-streaming-00375e30 --dataset analytics_001001 --from 20250628 --to 20241101 --exclude ""`
+
+Notes:
+- Only migrate a given day from one dataset to avoid duplicate work (though `$insert_id` dedupes at PostHog ingestion).
+- No `--include-intraday` is needed for past dates; it’s only for the current day.

@@ -405,7 +405,21 @@ def convert_and_optionally_send(rows: Iterable[Any], mode: str, ph: Optional[Pos
 def main():
     load_dotenv()
     parser = argparse.ArgumentParser(description="GA4 → PostHog migration helper")
-    parser.add_argument("--mode", choices=["tables", "ids", "events-summary", "test", "dry-run", "migrate", "migrate-range", "ph-scan", "verify-yesterday"], default="test")
+    parser.add_argument("--mode", choices=[
+        "tables",
+        "ids",
+        "events-summary",
+        "test",
+        "dry-run",
+        "migrate",
+        "migrate-range",
+        "ph-scan",
+        "verify-yesterday",
+        # New discovery/diff helpers
+        "bq-days",
+        "ph-days",
+        "find-gaps",
+    ], default="test")
     parser.add_argument("--project", default=env_str("GCP_PROJECT_ID"))
     parser.add_argument("--dataset", default=env_str("BQ_DATASET"))
     parser.add_argument("--start", default=env_str("START_DATE"))
@@ -438,6 +452,47 @@ def main():
         for r in rows:
             d = row_to_dict(r)
             print(" -", d.get("table_id"))
+        return
+
+    # Helper: list BigQuery day counts within range
+    if args.mode == "bq-days":
+        start = args.start
+        end = args.end
+        if not start or not end:
+            print("[red]--start and --end required[/red]")
+            sys.exit(2)
+        table_prefix = env_str("TABLE_PREFIX", "events_")
+        exclude = [e.strip() for e in (args.exclude or "").split(",") if e.strip()]
+        excludes = ", ".join([f'"{e}"' for e in exclude]) if exclude else ""
+        where_excludes = f"AND event_name NOT IN ({excludes})" if excludes else ""
+        union_intraday = ""
+        if args.include_intraday:
+            union_intraday = f"""
+            UNION ALL
+            SELECT _TABLE_SUFFIX AS day, COUNT(1) AS c
+            FROM `{args.project}.{args.dataset}.events_intraday_*`
+            WHERE _TABLE_SUFFIX BETWEEN '{start}' AND '{end}'
+              {where_excludes}
+            GROUP BY day
+            """
+        sql = f"""
+            SELECT day, SUM(c) as c FROM (
+              SELECT _TABLE_SUFFIX AS day, COUNT(1) AS c
+              FROM `{args.project}.{args.dataset}.{table_prefix}*`
+              WHERE _TABLE_SUFFIX BETWEEN '{start}' AND '{end}'
+                {where_excludes}
+              GROUP BY day
+              {union_intraday}
+            )
+            GROUP BY day
+            ORDER BY day
+        """
+        rows = run_query(client, "\n".join(l.strip() for l in sql.splitlines() if l.strip()))
+        out = {}
+        for r in rows:
+            d = row_to_dict(r)
+            out[str(d.get("day"))] = int(d.get("c") or 0)
+        print(out)
         return
 
     if args.mode == "ids":
@@ -557,6 +612,165 @@ def main():
         LIMIT 50
         """
         print(hogql(q))
+        return
+
+    # Helper: list PostHog per-day counts in range
+    if args.mode == "ph-days":
+        pat = args.ph_pat
+        proj = args.ph_project
+        def _valid_pat(p: Optional[str]) -> bool:
+            if not p:
+                return False
+            if "xxx" in p:
+                return False
+            return p.startswith("phx_") and len(p) > 20
+        if not _valid_pat(pat) or not proj:
+            print("[red]No valid PostHog Personal API Key provided. ph-days requires a PAT to query HogQL.[/red]")
+            print("Set PH_PERSONAL_API_KEY in .env or pass --ph-pat.")
+            sys.exit(2)
+        import requests
+        host = env_str("PH_HOST", "https://us.posthog.com").rstrip("/")
+        start = args.start.replace("-", "") if args.start else None
+        end = args.end.replace("-", "") if args.end else None
+        if not start or not end:
+            print("[red]--start and --end required (YYYYMMDD)[/red]")
+            sys.exit(2)
+        # Expand to full datetime window
+        start_dt = f"{start[:4]}-{start[4:6]}-{start[6:8]} 00:00:00"
+        end_dt = f"{end[:4]}-{end[4:6]}-{end[6:8]} 23:59:59"
+        q = f"""
+        SELECT formatDateTime(timestamp, '%Y%m%d') AS day, count() AS c
+        FROM events
+        WHERE timestamp >= toDateTime('{start_dt}') AND timestamp <= toDateTime('{end_dt}')
+        GROUP BY day
+        ORDER BY day
+        """
+        resp = requests.post(
+            f"{host}/api/projects/{proj}/query",
+            headers={"Authorization": f"Bearer {pat}"},
+            json={"query": {"kind": "HogQLQuery", "query": q}},
+            timeout=60,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        # Expect { 'results': [[day, c], ...] } shape
+        rows = data.get("results") or []
+        out = {str(day): int(c) for day, c in rows}
+        print(out)
+        return
+
+    # Helper: diff BigQuery vs PostHog days and suggest migrate commands
+    if args.mode == "find-gaps":
+        start = args.from_date or args.start
+        end = args.to_date or args.end
+        if not start or not end:
+            print("[red]--from/--to or --start/--end required (YYYYMMDD)[/red]")
+            sys.exit(2)
+        # 1) BigQuery day counts
+        table_prefix = env_str("TABLE_PREFIX", "events_")
+        exclude = [e.strip() for e in (args.exclude or "").split(",") if e.strip()]
+        excludes = ", ".join([f'"{e}"' for e in exclude]) if exclude else ""
+        where_excludes = f"AND event_name NOT IN ({excludes})" if excludes else ""
+        union_intraday = ""
+        if args.include_intraday:
+            union_intraday = f"""
+            UNION ALL
+            SELECT _TABLE_SUFFIX AS day, COUNT(1) AS c
+            FROM `{args.project}.{args.dataset}.events_intraday_*`
+            WHERE _TABLE_SUFFIX BETWEEN '{start}' AND '{end}'
+              {where_excludes}
+            GROUP BY day
+            """
+        bq_sql = f"""
+            SELECT day, SUM(c) as c FROM (
+              SELECT _TABLE_SUFFIX AS day, COUNT(1) AS c
+              FROM `{args.project}.{args.dataset}.{table_prefix}*`
+              WHERE _TABLE_SUFFIX BETWEEN '{start}' AND '{end}'
+                {where_excludes}
+              GROUP BY day
+              {union_intraday}
+            )
+            GROUP BY day
+            ORDER BY day
+        """
+        bq_rows = run_query(client, "\n".join(l.strip() for l in bq_sql.splitlines() if l.strip()))
+        bq_days = {str(row_to_dict(r).get("day")): int(row_to_dict(r).get("c") or 0) for r in bq_rows}
+
+        # 2) PostHog per-day counts
+        pat = args.ph_pat
+        proj = args.ph_project
+        def _valid_pat(p: Optional[str]) -> bool:
+            if not p:
+                return False
+            if "xxx" in p:
+                return False
+            return p.startswith("phx_") and len(p) > 20
+        if not _valid_pat(pat) or not proj:
+            print("[yellow]No valid PostHog PAT. We'll assume zero for PH and print all BQ days as pending.[/yellow]")
+            ph_days = {}
+        else:
+            import requests
+            host = env_str("PH_HOST", "https://us.posthog.com").rstrip("/")
+            start_dt = f"{start[:4]}-{start[4:6]}-{start[6:8]} 00:00:00"
+            end_dt = f"{end[:4]}-{end[4:6]}-{end[6:8]} 23:59:59"
+            q = f"""
+            SELECT formatDateTime(timestamp, '%Y%m%d') AS day, count() AS c
+            FROM events
+            WHERE timestamp >= toDateTime('{start_dt}') AND timestamp <= toDateTime('{end_dt}')
+            GROUP BY day
+            ORDER BY day
+            """
+            resp = requests.post(
+                f"{host}/api/projects/{proj}/query",
+                headers={"Authorization": f"Bearer {pat}"},
+                json={"query": {"kind": "HogQLQuery", "query": q}},
+                timeout=60,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            rows = data.get("results") or []
+            ph_days = {str(day): int(c) for day, c in rows}
+
+        # 3) Compute gaps
+        pending = sorted([d for d, c in bq_days.items() if (c > 0 and int(ph_days.get(d, 0)) == 0)])
+        extra = sorted([d for d, c in ph_days.items() if d not in bq_days])
+        print({
+            "range": {"from": start, "to": end},
+            "bq_days": len(bq_days),
+            "ph_days": len(ph_days),
+            "pending_days": pending,
+            "extra_in_ph": extra,
+        })
+
+        # 4) Suggest contiguous migrate-range commands for pending days
+        def contiguous_ranges(days: List[str]) -> List[Tuple[str, str]]:
+            if not days:
+                return []
+            # Expect format YYYYMMDD
+            from datetime import datetime, timedelta
+            fmt = "%Y%m%d"
+            dates = [datetime.strptime(d, fmt).date() for d in sorted(days)]
+            ranges: List[Tuple[str, str]] = []
+            start_d = dates[0]
+            prev = dates[0]
+            for dt in dates[1:]:
+                if (dt - prev).days == 1:
+                    prev = dt
+                    continue
+                ranges.append((start_d.strftime(fmt), prev.strftime(fmt)))
+                start_d = dt
+                prev = dt
+            ranges.append((start_d.strftime(fmt), prev.strftime(fmt)))
+            return ranges
+
+        ranges = contiguous_ranges(pending)
+        if ranges:
+            print("Suggested migrate-range commands for gaps:")
+            for rs, re in ranges:
+                intraday_flag = " --include-intraday" if args.include_intraday and re == end else ""
+                print(f"python scripts/ga4_posthog_migrate.py --mode migrate-range --from {rs} --to {re} --exclude \"\"{intraday_flag}")
+        else:
+            print("[green]No gaps detected in the provided range.[/green]")
         return
 
     if args.mode == "verify-yesterday":

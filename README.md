@@ -6,7 +6,7 @@ This workspace contains a small, self-contained utility to:
 - Convert GA4 events to PostHog schema and send them to PostHog (Step 3)
 
 It follows PostHog's migration guide and is tailored to your dataset:
-`device-streaming-00375e30.analytics_465735482`.
+`your-gcp-project-id.analytics_your_property_id`.
 
 Prerequisites
 
@@ -35,11 +35,11 @@ Setup
    - Copy `.env.example` to `.env` and fill values:
      - `cp .env.example .env`
    - Required values:
-     - `GCP_PROJECT_ID`: `device-streaming-00375e30`
-     - `BQ_DATASET`: `analytics_465735482`
+     - `GCP_PROJECT_ID`: `your-gcp-project-id`
+     - `BQ_DATASET`: `analytics_your_property_id`
      - `PH_PROJECT_API_KEY`: from your PostHog project settings
      - `PH_HOST`: `https://us.posthog.com` or `https://eu.posthog.com`
-     - `PH_PROJECT_ID`: `209207` (yours)
+     - `PH_PROJECT_ID`: `your-posthog-project-id`
      - `PH_PERSONAL_API_KEY`: Personal API token to query with HogQL (optional)
      - `START_DATE` / `END_DATE` in `YYYYMMDD` (date-sharded table suffixes)
 
@@ -180,22 +180,22 @@ After sunset, ensure your app/website captures directly to PostHog SDKs so futur
 
 Using a second dataset for backfill (BigQuery Data Transfer)
 
-If you’ve configured a GA4 BigQuery Data Transfer (Preview) to a new dataset (for example `analytics_001001`) to backfill older days:
+If you’ve configured a GA4 BigQuery Data Transfer (Preview) to a new dataset (for example `analytics_transfer_property_id`) to backfill older days:
 
 - Wait for the backfill to complete, then list available tables:
-  - `python scripts/ga4_posthog_migrate.py --mode tables --project device-streaming-00375e30 --dataset analytics_001001`
+  - `python scripts/ga4_posthog_migrate.py --mode tables --project your-gcp-project-id --dataset analytics_transfer_property_id`
 
 - Test a single day (example: 2025‑06‑28) without sending to PostHog:
-  - `python scripts/ga4_posthog_migrate.py --mode test --project device-streaming-00375e30 --dataset analytics_001001 --start 20250628 --end 20250628 --limit 50 --exclude ""`
+  - `python scripts/ga4_posthog_migrate.py --mode test --project your-gcp-project-id --dataset analytics_transfer_property_id --start 20250628 --end 20250628 --limit 50 --exclude ""`
 
 - Dry-run the conversion (preview transformed payloads):
-  - `python scripts/ga4_posthog_migrate.py --mode dry-run --project device-streaming-00375e30 --dataset analytics_001001 --start 20250628 --end 20250628 --limit 20 --exclude ""`
+  - `python scripts/ga4_posthog_migrate.py --mode dry-run --project your-gcp-project-id --dataset analytics_transfer_property_id --start 20250628 --end 20250628 --limit 20 --exclude ""`
 
 - Migrate that single day to PostHog (all events):
-  - `python scripts/ga4_posthog_migrate.py --mode migrate --project device-streaming-00375e30 --dataset analytics_001001 --start 20250628 --end 20250628 --exclude ""`
+  - `python scripts/ga4_posthog_migrate.py --mode migrate --project your-gcp-project-id --dataset analytics_transfer_property_id --start 20250628 --end 20250628 --exclude ""`
 
 - Migrate a backfilled range (example: 2025‑06‑28 → 2024‑11‑01):
-  - `python scripts/ga4_posthog_migrate.py --mode migrate-range --project device-streaming-00375e30 --dataset analytics_001001 --from 20250628 --to 20241101 --exclude ""`
+  - `python scripts/ga4_posthog_migrate.py --mode migrate-range --project your-gcp-project-id --dataset analytics_transfer_property_id --from 20250628 --to 20241101 --exclude ""`
 
 Backfill convenience script
 
@@ -210,7 +210,7 @@ and includes all events by default:
   - `python scripts/ga4_backfill_migrate.py --mode migrate-range --from 20250628 --to 20241101`
 
 Notes:
-- The wrapper defaults to `BQ_DATASET_BACKFILL` (from `.env`) or `analytics_001001`.
+- The wrapper defaults to `BQ_DATASET_BACKFILL` (from `.env`) or `analytics_transfer_property_id`.
 - You can still override with `--dataset` if needed.
 
 Notes:

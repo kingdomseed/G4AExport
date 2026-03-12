@@ -7,7 +7,7 @@ BigQuery Data Transfer backfills. It presets sensible defaults so you can
 easily target a separate backfill dataset and include all events by default.
 
 Defaults applied if not explicitly provided:
- - BQ_DATASET := $BQ_DATASET_BACKFILL or "analytics_001001"
+ - BQ_DATASET := $BQ_DATASET_BACKFILL or "analytics_transfer_property_id"
  - EXCLUDE_EVENT_NAMES := "" (include all events)
 
 Usage examples:
@@ -31,7 +31,7 @@ from pathlib import Path
 
 def main():
     # Prefer an explicit backfill dataset if provided via env, otherwise default
-    backfill_ds = os.getenv("BQ_DATASET_BACKFILL", "analytics_001001")
+    backfill_ds = os.getenv("BQ_DATASET_BACKFILL", "analytics_transfer_property_id")
     # Only set defaults if caller hasn't already set them or passed flags
     os.environ.setdefault("BQ_DATASET", backfill_ds)
     # Include all events by default for backfill
@@ -45,4 +45,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
